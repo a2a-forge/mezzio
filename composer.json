@@ -1,9 +1,16 @@
 {
     "name": "a2a-forge/mezzio",
-    "description": "Mezzio/PSR-15 integration for A2A Forge CORE: protocol handlers (JSON-RPC and HTTP+JSON), Agent Card discovery handler, route registration, typed server configuration, and thin PSR-11 factories. Framework integration only — protocol semantics live in a2a-forge/core.",
+    "description": "Mezzio/PSR-15 integration for A2A Forge CORE: protocol handlers (JSON-RPC and HTTP+JSON), Agent Card discovery handler, route registration, typed server configuration, and thin PSR-11 factories. Framework integration only \u2014 protocol semantics live in a2a-forge/core.",
     "type": "library",
     "license": "MIT",
-    "keywords": ["a2a", "agent2agent", "mezzio", "psr-15", "psr-7", "json-rpc"],
+    "keywords": [
+        "a2a",
+        "agent2agent",
+        "mezzio",
+        "psr-15",
+        "psr-7",
+        "json-rpc"
+    ],
     "authors": [
         {
             "name": "A2A Forge contributors"
@@ -34,18 +41,6 @@
             "A2aForge\\Mezzio\\Tests\\": "tests/"
         }
     },
-    "repositories": [
-        {
-            "type": "path",
-            "url": "../../packages/core",
-            "options": {
-                "symlink": true,
-                "versions": {
-                    "a2a-forge/core": "1.0.0"
-                }
-            }
-        }
-    ],
     "scripts": {
         "test": "phpunit --colors=always"
     },
