@@ -53,10 +53,20 @@ final readonly class AgentCardHandler implements RequestHandlerInterface
             return $this->error(405, 'Method not allowed.');
         }
 
-        try {
-            $this->versions->assertSupported($request);
-        } catch (A2aError $e) {
-            return $this->errorResponse($e);
+        // Spec 8.2: Agent Card discovery precedes protocol interaction, so a
+        // client may not yet know which A2A-Version to send. Discovery without
+        // a version is therefore served without version negotiation. When a
+        // version is explicitly supplied (header or request parameter), it is
+        // still negotiated: 1.0 is served, anything else is rejected with
+        // VersionNotSupportedError per spec 3.6.2. Actual A2A protocol
+        // operations (JsonRpcHandler, RestHandler) keep enforcing negotiation
+        // unconditionally and are unaffected by this exemption.
+        if ($this->versionIsSupplied($request)) {
+            try {
+                $this->versions->assertSupported($request);
+            } catch (A2aError $e) {
+                return $this->errorResponse($e);
+            }
         }
 
         try {
@@ -65,9 +75,22 @@ final readonly class AgentCardHandler implements RequestHandlerInterface
             return $this->errorResponse($e);
         }
 
-        return $this->jsonResponse($card->toArray())
+        $body = json_encode(
+            $card->toArray(),
+            JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT
+                | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
+        );
+
+        // Spec 8.6.1: Agent Card HTTP endpoints SHOULD include Cache-Control
+        // with a max-age directive and an ETag derived from the card content.
+        $etag = '"' . hash('sha256', $body) . '"';
+
+        return $this->responses->createResponse(200)
+            ->withBody($this->streams->createStream($body))
             ->withHeader('Content-Type', A2aProtocol::MEDIA_TYPE)
-            ->withHeader(A2aProtocol::HEADER_VERSION, A2aProtocol::VERSION);
+            ->withHeader(A2aProtocol::HEADER_VERSION, A2aProtocol::VERSION)
+            ->withHeader('Cache-Control', 'max-age=300, public')
+            ->withHeader('ETag', $etag);
     }
 
     private function error(int $status, string $message): ResponseInterface
@@ -80,6 +103,24 @@ final readonly class AgentCardHandler implements RequestHandlerInterface
     {
         return $this->jsonResponse($this->errors->toStatusBody($error), $error->httpStatus)
             ->withHeader('Content-Type', A2aProtocol::MEDIA_TYPE);
+    }
+
+    /**
+     * Reports whether the client explicitly supplied an A2A-Version, either as
+     * a header or as a request parameter (spec 3.6.1 permits both). Absence of
+     * both means discovery without a known version, which is served without
+     * version negotiation per spec 8.2.
+     */
+    private function versionIsSupplied(ServerRequestInterface $request): bool
+    {
+        if ($request->hasHeader(A2aProtocol::HEADER_VERSION)) {
+            return true;
+        }
+
+        $params = $request->getQueryParams();
+
+        return isset($params[A2aProtocol::HEADER_VERSION])
+            || isset($params[strtolower(A2aProtocol::HEADER_VERSION)]);
     }
 
     /**

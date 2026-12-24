@@ -82,7 +82,7 @@ final class RestHandlerTest extends TestCase
     }
 
     #[Test]
-    public function sendMessageReturnsTheTaskDirectly(): void
+    public function sendMessageReturnsAgentMessageForImmediateCompletion(): void
     {
         $response = $this->post(A2aProtocol::BASE_PATH . A2aProtocol::PATH_MESSAGE_SEND, self::sendBody('hi'));
 
@@ -91,9 +91,37 @@ final class RestHandlerTest extends TestCase
         self::assertSame('1.0', $response->getHeaderLine(A2aProtocol::HEADER_VERSION));
 
         $body = Requests::body($response);
-        self::assertSame('TASK_STATE_COMPLETED', $body['status']['state']);
-        self::assertSame('answer: hi', $body['artifacts'][0]['parts'][0]['text']);
-        self::assertArrayNotHasKey('jsonrpc', $body);
+        // REST: message:send wraps the Message in a "message" member (spec 4.1.6),
+        // not a JSON-RPC "result" wrapper, and not a bare Task.
+        self::assertArrayHasKey('message', $body);
+        self::assertArrayNotHasKey('task', $body);
+        $message = $body['message'];
+        self::assertArrayNotHasKey('status', $message);
+        self::assertArrayNotHasKey('artifacts', $message);
+        self::assertSame('ROLE_AGENT', $message['role']);
+        self::assertSame('answer: hi', $message['parts'][0]['text']);
+        self::assertArrayHasKey('taskId', $message);
+        self::assertArrayNotHasKey('jsonrpc', $message);
+    }
+
+    #[Test]
+    public function versionlessProtocolRequestIsRejected(): void
+    {
+        // Actual protocol operations keep enforcing strict version negotiation:
+        // a request without an A2A-Version is rejected.
+        $response = $this->handler()->handle(
+            Requests::rest(
+                'POST',
+                A2aProtocol::BASE_PATH . A2aProtocol::PATH_MESSAGE_SEND,
+                self::sendBody('hi'),
+            )->withoutHeader(A2aProtocol::HEADER_VERSION),
+        );
+
+        self::assertSame(400, $response->getStatusCode());
+        self::assertSame(A2aProtocol::MEDIA_TYPE, $response->getHeaderLine('Content-Type'));
+
+        $body = Requests::body($response);
+        self::assertSame('VERSION_NOT_SUPPORTED', $body['error']['details'][0]['reason']);
     }
 
     #[Test]
@@ -113,7 +141,8 @@ final class RestHandlerTest extends TestCase
         self::assertSame('TASK_STATE_WORKING', $frames[1]['statusUpdate']['status']['state']);
         self::assertSame('answer: hi', $frames[2]['artifactUpdate']['artifact']['parts'][0]['text']);
         self::assertSame('TASK_STATE_COMPLETED', $frames[3]['statusUpdate']['status']['state']);
-        self::assertTrue($frames[3]['statusUpdate']['final']);
+        // No non-spec 'final' flag on statusUpdate (spec 4.2.1).
+        self::assertArrayNotHasKey('final', $frames[3]['statusUpdate']);
     }
 
     #[Test]
@@ -151,7 +180,7 @@ final class RestHandlerTest extends TestCase
             $this->post(A2aProtocol::BASE_PATH . A2aProtocol::PATH_MESSAGE_SEND, self::sendBody()),
         );
 
-        $response = $this->get(A2aProtocol::BASE_PATH . A2aProtocol::PATH_TASKS . '/' . $sent['id'] . ':subscribe');
+        $response = $this->get(A2aProtocol::BASE_PATH . A2aProtocol::PATH_TASKS . '/' . $sent['message']['taskId'] . ':subscribe');
 
         self::assertStringContainsString('UNSUPPORTED_OPERATION', (string) $response->getBody());
         self::assertStringNotContainsString('text/event-stream', $response->getHeaderLine('Content-Type'));
@@ -205,22 +234,24 @@ final class RestHandlerTest extends TestCase
         ));
 
         self::assertSame(200, $response->getStatusCode());
-        self::assertSame('TASK_STATE_COMPLETED', Requests::body($response)['status']['state']);
-        self::assertSame('answer: hi', Requests::body($response)['artifacts'][0]['parts'][0]['text']);
+        $body = Requests::body($response);
+        self::assertSame('ROLE_AGENT', $body['message']['role']);
+        self::assertSame('answer: hi', $body['message']['parts'][0]['text']);
     }
 
     #[Test]
     public function getTaskReturnsAStoredTask(): void
     {
-        $id = Requests::body(
+        $sent = Requests::body(
             $this->post(A2aProtocol::BASE_PATH . A2aProtocol::PATH_MESSAGE_SEND, self::sendBody()),
-        )['id'];
+        );
+        $id = $sent['message']['taskId'];
 
         $body = Requests::body(
             $this->get(A2aProtocol::BASE_PATH . A2aProtocol::PATH_TASKS . '/' . $id),
         );
 
-        self::assertSame($id, $body['id']);
+        self::assertSame($id, $body['task']['id']);
     }
 
     #[Test]
@@ -248,9 +279,10 @@ final class RestHandlerTest extends TestCase
     #[Test]
     public function cancelReturnsAFailedPreconditionStatus(): void
     {
-        $id = Requests::body(
+        $sent = Requests::body(
             $this->post(A2aProtocol::BASE_PATH . A2aProtocol::PATH_MESSAGE_SEND, self::sendBody()),
-        )['id'];
+        );
+        $id = $sent['message']['taskId'];
 
         $response = $this->post(A2aProtocol::BASE_PATH . A2aProtocol::PATH_TASKS . '/' . $id . ':cancel');
         $body     = Requests::body($response);
@@ -425,8 +457,8 @@ final class RestHandlerTest extends TestCase
             ),
         );
 
-        self::assertSame('TASK_STATE_FAILED', $body['status']['state']);
-        self::assertSame('boom', $body['status']['message']['parts'][0]['text']);
+        self::assertSame('TASK_STATE_FAILED', $body['task']['status']['state']);
+        self::assertSame('boom', $body['task']['status']['message']['parts'][0]['text']);
     }
 
     #[Test]
@@ -442,15 +474,16 @@ final class RestHandlerTest extends TestCase
         $body     = Requests::body($response);
 
         self::assertSame(200, $response->getStatusCode());
-        self::assertSame('TASK_STATE_FAILED', $body['status']['state']);
+        self::assertSame('TASK_STATE_FAILED', $body['task']['status']['state']);
     }
 
     #[Test]
     public function theSameTaskStoreBacksBothBindings(): void
     {
-        $id = Requests::body(
+        $sent = Requests::body(
             $this->post(A2aProtocol::BASE_PATH . A2aProtocol::PATH_MESSAGE_SEND, self::sendBody()),
-        )['id'];
+        );
+        $id = $sent['message']['taskId'];
 
         self::assertCount(1, $this->tasks->all());
         self::assertNotNull($this->tasks->get($id));

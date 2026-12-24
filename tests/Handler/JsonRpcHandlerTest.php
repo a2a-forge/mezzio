@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace A2aForge\Mezzio\Tests\Handler;
 
+use A2aForge\Core\A2aError;
 use A2aForge\Core\A2aProtocol;
 use A2aForge\Core\A2aTaskState;
 use A2aForge\Core\InMemoryTaskStore;
@@ -85,7 +86,7 @@ final class JsonRpcHandlerTest extends TestCase
     }
 
     #[Test]
-    public function sendMessageReturnsAProtocolTask(): void
+    public function sendMessageReturnsAgentMessageForImmediateCompletion(): void
     {
         $response = $this->call('SendMessage', ['message' => self::userMessage('hi')]);
 
@@ -96,12 +97,14 @@ final class JsonRpcHandlerTest extends TestCase
         $body = Requests::body($response);
         self::assertSame('2.0', $body['jsonrpc']);
         self::assertSame(1, $body['id']);
-        self::assertSame('TASK_STATE_COMPLETED', $body['result']['task']['status']['state']);
-        self::assertSame('answer: hi', $body['result']['task']['artifacts'][0]['parts'][0]['text']);
+        self::assertArrayNotHasKey('task', $body['result']);
+        self::assertArrayHasKey('message', $body['result']);
+        self::assertSame('ROLE_AGENT', $body['result']['message']['role']);
+        self::assertSame('answer: hi', $body['result']['message']['parts'][0]['text']);
     }
 
     #[Test]
-    public function sendMessageHonoursAProvidedContextIdButNotAForeignTaskId(): void
+    public function sendMessageRejectsAForeignTaskIdWithTaskNotFound(): void
     {
         $response = $this->call('SendMessage', [
             'message' => self::userMessage('hi', [
@@ -110,14 +113,14 @@ final class JsonRpcHandlerTest extends TestCase
             ]),
         ]);
 
-        $task = Requests::body($response)['result']['task'];
+        $body = Requests::body($response);
 
-        self::assertSame('ctx-x', $task['contextId']);
-
-        // Task ids are server-generated (spec 3.1.1). A client-supplied id for
-        // a task the server has never seen is a correlation hint, not an
-        // instruction, so the server assigns its own.
-        self::assertNotSame('task-x', $task['id']);
+        // Spec 3.4.2 (CORE-MULTI-004): a client-supplied taskId that does
+        // not correspond to an existing task MUST yield TaskNotFoundError,
+        // not a silently created new task under that id.
+        self::assertSame(-32001, $body['error']['code']);
+        self::assertSame('TASK_NOT_FOUND', $body['error']['data'][0]['reason']);
+        self::assertSame('task-x', $body['error']['data'][0]['metadata']['taskId']);
     }
 
     #[Test]
@@ -134,10 +137,10 @@ final class JsonRpcHandlerTest extends TestCase
             ]),
         ]);
 
-        $task = Requests::body($response)['result']['task'];
+        $message = Requests::body($response)['result']['message'];
 
         // A known task id is a reference to existing work, so it is honoured.
-        self::assertSame('task-known', $task['id']);
+        self::assertSame('task-known', $message['taskId']);
     }
 
     #[Test]
@@ -176,7 +179,9 @@ final class JsonRpcHandlerTest extends TestCase
         self::assertSame('TASK_STATE_WORKING', $frames[1]['statusUpdate']['status']['state']);
         self::assertSame('answer: hi', $frames[2]['artifactUpdate']['artifact']['parts'][0]['text']);
         self::assertSame('TASK_STATE_COMPLETED', $frames[3]['statusUpdate']['status']['state']);
-        self::assertTrue($frames[3]['statusUpdate']['final']);
+        // No non-spec 'final' flag on statusUpdate (spec 4.2.1); the terminal
+        // state is conveyed by the status itself.
+        self::assertArrayNotHasKey('final', $frames[3]['statusUpdate']);
     }
 
     #[Test]
@@ -196,10 +201,51 @@ final class JsonRpcHandlerTest extends TestCase
     }
 
     #[Test]
+    public function subscribeToMissingTaskReturnsCanonicalJsonRpcErrorStructure(): void
+    {
+        // Spec 3.1.6 / 3.4.2 (STREAM-SUB-004): the JSON-RPC binding must
+        // return the canonical TaskNotFoundError shape (-32001, ErrorInfo
+        // detail with reason TASK_NOT_FOUND) and must not establish an SSE
+        // stream for a non-existent task.
+        $response = $this->call('SubscribeToTask', ['id' => 'no-such-task'], 'sub-req-1');
+        $body     = Requests::body($response);
+
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame('application/json', $response->getHeaderLine('Content-Type'));
+        self::assertNotSame('text/event-stream', $response->getHeaderLine('Content-Type'));
+        self::assertSame('2.0', $body['jsonrpc']);
+        self::assertSame('sub-req-1', $body['id']);
+        self::assertSame(-32001, $body['error']['code']);
+        self::assertIsString($body['error']['message']);
+        self::assertNotEmpty($body['error']['message']);
+        self::assertIsArray($body['error']['data']);
+        self::assertNotEmpty($body['error']['data']);
+
+        $detail = $body['error']['data'][0];
+        self::assertSame(A2aError::ERROR_INFO_TYPE, $detail['@type']);
+        self::assertSame('TASK_NOT_FOUND', $detail['reason']);
+        self::assertSame(A2aError::ERROR_DOMAIN, $detail['domain']);
+        self::assertSame(['taskId' => 'no-such-task'], $detail['metadata']);
+    }
+
+    #[Test]
+    public function subscribeToMissingTaskEstablishesNoSubscription(): void
+    {
+        // No task should be created or modified by a failed subscription.
+        $countBefore = count($this->tasks->all());
+
+        $response = $this->call('SubscribeToTask', ['id' => 'ghost-task']);
+        Requests::body($response); // drain
+
+        self::assertSame($countBefore, count($this->tasks->all()));
+        self::assertFalse($this->tasks->has('ghost-task'));
+    }
+
+    #[Test]
     public function subscribeToTerminalTaskIsUnsupportedOperation(): void
     {
         $sent = Requests::body($this->call('SendMessage', ['message' => self::userMessage()]));
-        $id   = $sent['result']['task']['id'];
+        $id   = $sent['result']['message']['taskId'];
 
         $response = $this->call('SubscribeToTask', ['id' => $id]);
         $body     = Requests::body($response);
@@ -278,11 +324,11 @@ final class JsonRpcHandlerTest extends TestCase
     public function getTaskReturnsAPreviouslyStoredTask(): void
     {
         $sent = Requests::body($this->call('SendMessage', ['message' => self::userMessage()]));
-        $id   = $sent['result']['task']['id'];
+        $id   = $sent['result']['message']['taskId'];
 
         $body = Requests::body($this->call('GetTask', ['id' => $id]));
 
-        self::assertSame($id, $body['result']['task']['id']);
+        self::assertSame($id, $body['result']['id']);
     }
 
     #[Test]
@@ -302,7 +348,7 @@ final class JsonRpcHandlerTest extends TestCase
     public function cancelTaskIsRejectedAsNotCancelable(): void
     {
         $sent = Requests::body($this->call('SendMessage', ['message' => self::userMessage()]));
-        $id   = $sent['result']['task']['id'];
+        $id   = $sent['result']['message']['taskId'];
 
         $response = $this->call('CancelTask', ['id' => $id]);
         $body     = Requests::body($response);
@@ -312,13 +358,17 @@ final class JsonRpcHandlerTest extends TestCase
     }
 
     #[Test]
-    public function extendedAgentCardIsNotConfigured(): void
+    public function extendedAgentCardNotSupportedReturnsUnsupportedOperation(): void
     {
         $response = $this->call('GetExtendedAgentCard');
         $body     = Requests::body($response);
 
         self::assertSame(200, $response->getStatusCode());
-        self::assertSame(-32007, $body['error']['code']);
+        // Spec 3.3.4 (CORE-CAP-003): the harness card advertises
+        // extendedAgentCard=false, so GetExtendedAgentCard MUST return
+        // UnsupportedOperationError (-32004), not ExtendedAgentCardNotConfigured
+        // (-32007, which is reserved for "declared supported but not configured").
+        self::assertSame(-32004, $body['error']['code']);
     }
 
     #[Test]
@@ -400,6 +450,28 @@ final class JsonRpcHandlerTest extends TestCase
     }
 
     #[Test]
+    public function versionlessProtocolRequestIsRejectedBeforeDispatch(): void
+    {
+        // Actual protocol operations keep enforcing strict version negotiation:
+        // a request without an A2A-Version is rejected before the executor runs.
+        // JSON-RPC over HTTP carries the error in the body with HTTP 200
+        // (spec 9.5), consistent with unsupportedProtocolVersionIsRejectedBeforeDispatch.
+        $request = Requests::jsonRpc(Requests::json([
+            'jsonrpc' => '2.0',
+            'id'      => 1,
+            'method'  => 'SendMessage',
+        ]))->withoutHeader(A2aProtocol::HEADER_VERSION);
+
+        self::assertFalse($request->hasHeader(A2aProtocol::HEADER_VERSION));
+
+        $response = $this->handler()->handle($request);
+
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame(-32009, Requests::body($response)['error']['code']);
+        self::assertSame(0, $this->executor->runCount);
+    }
+
+    #[Test]
     public function missingMessageIsInvalidParams(): void
     {
         $response = $this->call('SendMessage', []);
@@ -432,6 +504,106 @@ final class JsonRpcHandlerTest extends TestCase
     public function cancelTaskWithoutIdIsInvalidParams(): void
     {
         self::assertSame(-32602, Requests::body($this->call('CancelTask'))['error']['code']);
+    }
+
+    #[Test]
+    public function missingTaskErrorDataIsCanonicalErrorInfoArray(): void
+    {
+        $response = $this->call('GetTask', ['id' => 'missing-task']);
+        $body     = Requests::body($response);
+
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame(-32001, $body['error']['code']);
+        self::assertIsString($body['error']['message']);
+        self::assertNotEmpty($body['error']['message']);
+        self::assertIsArray($body['error']['data']);
+        self::assertNotEmpty($body['error']['data']);
+
+        $detail = $body['error']['data'][0];
+        self::assertSame(A2aError::ERROR_INFO_TYPE, $detail['@type']);
+        self::assertSame('TASK_NOT_FOUND', $detail['reason']);
+        self::assertSame(A2aError::ERROR_DOMAIN, $detail['domain']);
+        self::assertSame(['taskId' => 'missing-task'], $detail['metadata']);
+    }
+
+    #[Test]
+    public function nonCancelableTaskErrorDataIsCanonicalErrorInfoArray(): void
+    {
+        $sent = Requests::body($this->call('SendMessage', ['message' => self::userMessage()]));
+        $id   = $sent['result']['message']['taskId'];
+
+        $response = $this->call('CancelTask', ['id' => $id]);
+        $body     = Requests::body($response);
+
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame(-32002, $body['error']['code']);
+        self::assertIsArray($body['error']['data']);
+        self::assertNotEmpty($body['error']['data']);
+
+        $detail = $body['error']['data'][0];
+        self::assertSame(A2aError::ERROR_INFO_TYPE, $detail['@type']);
+        self::assertSame('TASK_NOT_CANCELABLE', $detail['reason']);
+        self::assertSame(A2aError::ERROR_DOMAIN, $detail['domain']);
+        self::assertSame(['taskId' => $id], $detail['metadata']);
+    }
+
+    #[Test]
+    public function unsupportedOperationErrorDataIsCanonicalErrorInfoArray(): void
+    {
+        $response = $this->call('GetExtendedAgentCard');
+        $body     = Requests::body($response);
+
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame(-32004, $body['error']['code']);
+        self::assertIsArray($body['error']['data']);
+        self::assertNotEmpty($body['error']['data']);
+
+        $detail = $body['error']['data'][0];
+        self::assertSame(A2aError::ERROR_INFO_TYPE, $detail['@type']);
+        self::assertSame('UNSUPPORTED_OPERATION', $detail['reason']);
+        self::assertSame(A2aError::ERROR_DOMAIN, $detail['domain']);
+    }
+
+    #[Test]
+    public function standardJsonRpcErrorDataIsEmptyArray(): void
+    {
+        // Standard JSON-RPC errors (-32700 to -32603) do not carry A2A
+        // ErrorInfo reasons; their data array is empty.
+        $response = $this->handler()->handle(Requests::jsonRpc('{broken'));
+        $body     = Requests::body($response);
+
+        self::assertSame(200, $response->getStatusCode());
+        self::assertSame(-32700, $body['error']['code']);
+        self::assertSame([], $body['error']['data']);
+    }
+
+    #[Test]
+    public function invalidRequestErrorDataIsEmptyArray(): void
+    {
+        $response = $this->handler()->handle(Requests::jsonRpc(Requests::json([
+            'jsonrpc' => '2.0',
+            'id'      => 1,
+        ])));
+        $body = Requests::body($response);
+
+        self::assertSame(-32600, $body['error']['code']);
+        self::assertSame([], $body['error']['data']);
+    }
+
+    #[Test]
+    public function methodNotFoundErrorDataIsEmptyArray(): void
+    {
+        $response = $this->call('Nope');
+        $body     = Requests::body($response);
+
+        self::assertSame(-32601, $body['error']['code']);
+        self::assertSame([], $body['error']['data']);
+    }
+
+    #[Test]
+    public function invalidParamsErrorDataIsEmptyArray(): void
+    {
+        self::assertSame([], Requests::body($this->call('GetTask'))['error']['data']);
     }
 
     #[Test]
@@ -557,9 +729,11 @@ final class JsonRpcHandlerTest extends TestCase
             'configuration' => ['returnImmediately' => false],
         ]);
 
-        $task = Requests::body($response)['result']['task'];
+        $body = Requests::body($response);
+        $message = $body['result']['message'];
 
-        self::assertSame('TASK_STATE_COMPLETED', $task['status']['state']);
+        self::assertArrayNotHasKey('task', $body['result']);
+        self::assertSame('ROLE_AGENT', $message['role']);
         self::assertSame(1, $this->executor->runCount);
     }
 
@@ -592,7 +766,7 @@ final class JsonRpcHandlerTest extends TestCase
 
         $body = Requests::body($this->call('CancelTask', ['id' => $id]));
 
-        self::assertSame('TASK_STATE_CANCELED', $body['result']['task']['status']['state']);
+        self::assertSame('TASK_STATE_CANCELED', $body['result']['status']['state']);
     }
 
     #[Test]
@@ -610,7 +784,7 @@ final class JsonRpcHandlerTest extends TestCase
 
         // Cancellation is best effort: the worker is mid-execution and stops at
         // its next checkpoint.
-        self::assertSame('TASK_STATE_WORKING', $body['result']['task']['status']['state']);
+        self::assertSame('TASK_STATE_WORKING', $body['result']['status']['state']);
         self::assertTrue($this->tasks->isCancelRequested($id));
     }
 
